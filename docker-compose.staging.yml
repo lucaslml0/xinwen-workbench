@@ -1,0 +1,23 @@
+services:
+  workbench-staging:
+    build: .
+    image: xinwen-workbench:staging
+    container_name: xinwen-workbench-staging
+    restart: "no"
+    env_file: .env
+    environment:
+      - WB_CHAT_DIR=/data/chat
+      - WB_BUS_DIR=/data/agent-bus
+      - WB_CHAT_DB=/data/chat/chat.db
+      - WB_CHAT_DB_DUALWRITE=1
+      - WB_CHAT_DB_READ=1
+    ports:
+      - "127.0.0.1:18081:18080"
+    volumes:
+      - ./data-staging:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; s=socket.create_connection(('127.0.0.1',18080),timeout=2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

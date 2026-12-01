@@ -19,7 +19,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 #app{display:flex;height:100dvh}
 #agents{width:260px;flex-shrink:0;background:var(--card);border-right:1px solid var(--border);display:flex;flex-direction:column}
 #agents h2{margin:0;padding:14px 16px;font-size:15px;border-bottom:1px solid var(--border)}
+#agents h3{margin:0;padding:10px 16px 4px;font-size:12px;color:var(--muted);font-weight:600}
 #agentList{overflow-y:auto;flex:1}
+#mentionPop{position:absolute;left:16px;right:16px;bottom:100%;margin-bottom:6px;background:var(--card);border:1px solid var(--border);border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.12);max-height:180px;overflow-y:auto;display:none;z-index:5}
+#mentionPop .mi{padding:9px 12px;cursor:pointer;font-size:14px}
+#mentionPop .mi:hover{background:var(--accent-soft)}
+#mentionPop .mi b{color:var(--accent)}
 .agent{padding:12px 16px;border-bottom:1px solid #f0f0f0;cursor:pointer;display:flex;gap:10px;align-items:flex-start}
 .agent:hover{background:#fafafa}
 .agent.active{background:var(--accent-soft)}
@@ -52,7 +57,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 .msg img{max-width:100%;border-radius:8px;display:block}
 .msg a{color:var(--accent)}
 #typing{padding:0 16px 6px;color:var(--muted);font-size:13px;min-height:20px}
-#composer{padding:12px 16px;background:var(--card);border-top:1px solid var(--border);display:flex;gap:10px;align-items:flex-end}
+#composer{padding:12px 16px;background:var(--card);border-top:1px solid var(--border);display:flex;gap:10px;align-items:flex-end;position:relative}
 #inputWrap{flex:1;display:flex;flex-direction:column;min-width:0}
 #resizeHandle{height:14px;flex-shrink:0;cursor:ns-resize;touch-action:none;display:flex;align-items:center;justify-content:center;user-select:none;-webkit-user-select:none}
 #resizeHandle::after{content:"";width:36px;height:4px;border-radius:2px;background:#d4d4d8}
@@ -78,13 +83,14 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 </head>
 <body>
 <div id="app">
-  <div id="agents"><h2>助手</h2><div id="agentList"></div></div>
+  <div id="agents"><h2>聊天</h2><h3>群聊</h3><div id="groupList"></div><h3>助手</h3><div id="agentList"></div></div>
   <div id="main">
     <div id="chatHead"><button id="backBtn" aria-label="返回助手列表">‹</button><div class="avatar" id="headAvatar">R</div><div><div class="title" id="headName">加载中…</div><div class="status" id="headStatus"></div><div class="quota" id="headQuota"></div></div></div>
     <div id="msgs"></div>
     <div id="typing"></div>
     <div id="err"></div>
     <div id="composer">
+      <div id="mentionPop"></div>
       <input type="file" id="fileInput" style="display:none">
       <button id="uploadBtn" title="上传图片/文件">＋</button>
       <div id="inputWrap"><div id="resizeHandle" title="上下拖动调整输入框高度" aria-label="拖动调整输入框高度"></div><textarea id="input" rows="1" placeholder="给 Rumi 发消息…（Cmd/Alt+Enter 发送，Enter 换行）"></textarea></div>
@@ -98,15 +104,37 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 if("serviceWorker" in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("/sw.js").catch(function(){});});}
 var params=new URLSearchParams(location.search);
 var current=params.get("agent")||"rumi";
-if(params.get("agent"))document.body.classList.add("show-chat");
+var currentRoom=params.get("room")||("dm:"+current);
+if(params.get("room")==="general")currentRoom="general";
 var agents=[];
+var rooms=[];
+var groupMembers=[];
 var msgs=[];
+if(params.get("agent")||params.get("room"))document.body.classList.add("show-chat");
 var es=null, pollTimer=null, agentsTimer=null;
 var streamBubble=null, streamId=null;
 function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function fmtTs(ts){if(!ts)return"";var d=new Date(ts*1000);return ("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2);}
 function showErr(t){var e=document.getElementById("err");if(!t){e.style.display="none";e.textContent="";return;}e.style.display="block";e.textContent=t;}
 function api(path,opt){return fetch(path,Object.assign({credentials:"same-origin",headers:{"Content-Type":"application/json"}},opt||{}));}
+function renderGroups(){
+  var gl=document.getElementById("groupList");gl.innerHTML="";
+  rooms.forEach(function(r){
+    if(r.type!=="group")return;
+    var div=document.createElement("div");div.className="agent"+(r.id===currentRoom?" active":"");
+    div.innerHTML='<div class="avatar">群</div><div class="info"><div class="name">'+esc(r.name)+'</div><div class="role">群聊 · '+(r.members||[]).length+' 位成员</div><div class="last">历史不迁，新群聊从空开始</div></div>';
+    div.onclick=function(){selectRoom(r.id);};
+    gl.appendChild(div);
+  });
+}
+function loadRooms(){
+  return api("/api/chat/rooms").then(function(r){return r.json();}).then(function(d){
+    rooms=d.rooms||[];
+    var g=rooms.find(function(r){return r.id==="general";});
+    groupMembers=g?(g.members||[]):[];
+    renderGroups();
+  }).catch(function(){});
+}
 function renderAgents(){
   var list=document.getElementById("agentList");list.innerHTML="";
   agents.forEach(function(a){
@@ -118,7 +146,13 @@ function renderAgents(){
     list.appendChild(div);
   });
   var cur=agents.find(function(a){return a.id===current;});
-  if(cur){document.getElementById("headAvatar").innerHTML=(cur.hasAvatar&&cur.img?'<img src="'+esc(cur.img)+'" alt="" onerror="this.remove()">':'')+esc(cur.initial||cur.name.slice(0,1));document.getElementById("headName").textContent=cur.name;document.getElementById("headStatus").textContent=cur.statusText||"";document.getElementById("headQuota").textContent=(cur.quota!=null)?("免费额度剩余 "+cur.quota+"%"+(cur.quotaReset?" · "+cur.quotaReset+"重置":"")+(cur.quotaTokens!=null?" · 附加词元剩 "+cur.quotaTokens:"")):"免费额度未上报";}
+  if(currentRoom==="general"){
+    document.getElementById("headAvatar").textContent="群";
+    document.getElementById("headName").textContent="general";
+    document.getElementById("headStatus").textContent="群聊 · 全体成员";
+    document.getElementById("headQuota").textContent="";
+    document.getElementById("input").placeholder="在群聊里发消息…（@all 通知全体，Cmd/Alt+Enter 发送，Enter 换行）";
+  }else if(cur){document.getElementById("headAvatar").innerHTML=(cur.hasAvatar&&cur.img?'<img src="'+esc(cur.img)+'" alt="" onerror="this.remove()">':'')+esc(cur.initial||cur.name.slice(0,1));document.getElementById("headName").textContent=cur.name;document.getElementById("headStatus").textContent=cur.statusText||"";document.getElementById("headQuota").textContent=(cur.quota!=null)?("免费额度剩余 "+cur.quota+"%"+(cur.quotaReset?" · "+cur.quotaReset+"重置":"")+(cur.quotaTokens!=null?" · 附加词元剩 "+cur.quotaTokens:"")):"免费额度未上报";document.getElementById("input").placeholder="给 "+cur.name+" 发消息…（Cmd/Alt+Enter 发送，Enter 换行）";}
 }
 function renderMsgs(){
   var box=document.getElementById("msgs");box.innerHTML="";
@@ -147,28 +181,39 @@ function loadAgents(){
   });
 }
 function loadMsgs(markRead){
-  return api("/api/chat/messages?agent="+encodeURIComponent(current)).then(function(r){if(r.status===401)throw new Error("unauthorized");return r.json();}).then(function(d){
+  var url=currentRoom==="general"?"/api/chat/messages?room=general":"/api/chat/messages?agent="+encodeURIComponent(current);
+  return api(url).then(function(r){if(r.status===401)throw new Error("unauthorized");return r.json();}).then(function(d){
     if(!d.ok)throw new Error(d.msg||"加载消息失败");
     msgs=d.messages||[];
     renderMsgs();
     if(markRead!==false&&msgs.length){
       var last=msgs[msgs.length-1].id;
-      api("/api/chat/read",{method:"POST",body:JSON.stringify({agent:current,up_to:last})}).catch(function(){});
+      var body=currentRoom==="general"?{room:"general",up_to:last}:{agent:current,up_to:last};
+      api("/api/chat/read",{method:"POST",body:JSON.stringify(body)}).catch(function(){});
     }
   });
 }
+function selectRoom(id){
+  currentRoom=id;
+  document.body.classList.add("show-chat");
+  try{history.replaceState(null,"","/chat?room="+encodeURIComponent(id));}catch(e){}
+  streamBubble=null;streamId=null;
+  renderAgents();renderGroups();loadMsgs().catch(function(e){showErr(String(e.message||e));});
+}
 function selectAgent(id){
   current=id;
+  currentRoom="dm:"+id;
   document.body.classList.add("show-chat");
   try{history.replaceState(null,"","/chat?agent="+encodeURIComponent(id));}catch(e){}
   streamBubble=null;streamId=null;
-  renderAgents();loadMsgs().catch(function(e){showErr(String(e.message||e));});
+  renderAgents();renderGroups();loadMsgs().catch(function(e){showErr(String(e.message||e));});
 }
 function sendText(){
   var ta=document.getElementById("input");var text=ta.value.trim();
   if(!text)return;
   var btn=document.getElementById("sendBtn");btn.disabled=true;
-  api("/api/chat/send",{method:"POST",body:JSON.stringify({agent:current,text:text})}).then(function(r){return r.json().then(function(d){return {st:r.status,d:d};});}).then(function(res){
+  var body=currentRoom==="general"?{room:"general",text:text}:{agent:current,text:text};
+  api("/api/chat/send",{method:"POST",body:JSON.stringify(body)}).then(function(r){return r.json().then(function(d){return {st:r.status,d:d};});}).then(function(res){
     btn.disabled=false;
     if(!res.d.ok){showErr(res.d.msg||("发送失败 "+res.st));return;}
     ta.value="";showErr("");
@@ -179,7 +224,7 @@ function startSSE(){
   if(!("EventSource" in window))return false;
   try{es=new EventSource("/api/chat/stream");}catch(e){return false;}
   es.addEventListener("hello",function(ev){try{var d=JSON.parse(ev.data);if(d.stream&&d.stream[current])showStream(d.stream[current].stream_id,d.stream[current].text);}catch(e){}});
-  es.addEventListener("message",function(ev){try{var d=JSON.parse(ev.data);if(d.agent!==current)return;var m=d.message;if(!msgs.some(function(x){return x.id===m.id;})){msgs.push(m);renderMsgs();var last=msgs[msgs.length-1].id;api("/api/chat/read",{method:"POST",body:JSON.stringify({agent:current,up_to:last})}).catch(function(){});}}catch(e){}});
+  es.addEventListener("message",function(ev){try{var d=JSON.parse(ev.data);if(d.room){if(d.room!==currentRoom)return;}else if(d.agent!==current)return;var m=d.message;if(!msgs.some(function(x){return x.id===m.id;})){msgs.push(m);renderMsgs();var last=msgs[msgs.length-1].id;var body=currentRoom==="general"?{room:"general",up_to:last}:{agent:current,up_to:last};api("/api/chat/read",{method:"POST",body:JSON.stringify(body)}).catch(function(){});}}catch(e){}});
   es.addEventListener("typing",function(ev){try{var d=JSON.parse(ev.data);if(d.agent!==current)return;document.getElementById("typing").textContent=d.typing?"对方正在输入…":"";}catch(e){}});
   es.addEventListener("stream",function(ev){try{var d=JSON.parse(ev.data);if(d.agent!==current)return;if(d.done){clearStream();loadMsgs(false);}else{showStream(d.stream_id,d.text);}}catch(e){}});
   es.onerror=function(){/* 浏览器会自动重连；同时靠轮询兜底 */};
@@ -194,17 +239,48 @@ function showStream(sid,text){
 }
 function clearStream(){streamBubble=null;streamId=null;}
 document.getElementById("sendBtn").onclick=sendText;
+(function(){
+  // @ 弹出成员列表（仅群聊）：@all 或 @单个成员，点选插入
+  var pop=document.getElementById("mentionPop");
+  var ta=document.getElementById("input");
+  ta.addEventListener("input",function(){
+    var pos=ta.selectionStart||0;
+    var v=ta.value.slice(0,pos);
+    var m=v.match(/@([A-Za-z0-9_\u4e00-\u9fa5]*)$/);
+    if(!m||currentRoom!=="general"){pop.style.display="none";return;}
+    var q=(m[1]||"").toLowerCase();
+    var cands=[{id:"all"}].concat((groupMembers||[]).filter(function(x){return x!=="user";}).map(function(x){return {id:x};}));
+    cands=cands.filter(function(c){return c.id.toLowerCase().indexOf(q)===0;});
+    if(!cands.length){pop.style.display="none";return;}
+    pop.innerHTML="";
+    cands.forEach(function(c){
+      var div=document.createElement("div");div.className="mi";
+      div.innerHTML="<b>@"+esc(c.id)+"</b> "+(c.id==="all"?"全体成员":"");
+      div.onclick=function(){
+        var before=ta.value.slice(0,pos-m[0].length);
+        var after=ta.value.slice(pos);
+        ta.value=before+"@"+c.id+" "+after;
+        pop.style.display="none";ta.focus();
+        try{ta.selectionStart=ta.selectionEnd=(before+"@"+c.id+" ").length;}catch(e){}
+      };
+      pop.appendChild(div);
+    });
+    pop.style.display="block";
+  });
+  ta.addEventListener("blur",function(){setTimeout(function(){pop.style.display="none";},200);});
+})();
 document.getElementById("backBtn").onclick=function(){document.body.classList.remove("show-chat");try{history.replaceState(null,"","/chat");}catch(e){}};
 document.getElementById("input").addEventListener("keydown",function(e){if(e.key==="Enter"&&(e.metaKey||e.altKey)){e.preventDefault();sendText();}});
 (function(){var ta=document.getElementById("input");var handle=document.getElementById("resizeHandle");var MIN_H=44;function maxH(){return Math.max(MIN_H,Math.round(window.innerHeight*0.45));}function setH(h){h=Math.max(MIN_H,Math.min(maxH(),h));ta.style.height=h+"px";return h;}handle.addEventListener("pointerdown",function(e){e.preventDefault();var startY=e.clientY,startH=ta.getBoundingClientRect().height;try{handle.setPointerCapture(e.pointerId);}catch(err){}function mv(ev){setH(startH+(startY-ev.clientY));}function up(){handle.removeEventListener("pointermove",mv);handle.removeEventListener("pointerup",up);handle.removeEventListener("pointercancel",up);}handle.addEventListener("pointermove",mv);handle.addEventListener("pointerup",up);handle.addEventListener("pointercancel",up);});})();
 document.getElementById("uploadBtn").onclick=function(){document.getElementById("fileInput").click();};
 document.getElementById("fileInput").addEventListener("change",function(e){
   var f=e.target.files&&e.target.files[0];if(!f)return;
+  if(currentRoom==="general"){showErr("群聊暂不支持上传图片/文件，请切到 DM 再传");e.target.value="";return;}
   var rd=new FileReader();
   rd.onload=function(){api("/api/chat/upload",{method:"POST",body:JSON.stringify({agent:current,filename:f.name,mime:f.type||"",data:rd.result})}).then(function(r){return r.json();}).then(function(d){if(!d.ok)showErr(d.msg||"上传失败");else loadMsgs(false);}).catch(function(err){showErr(String(err.message||err));});};
   rd.readAsDataURL(f);e.target.value="";
 });
-loadAgents().then(function(){return loadMsgs();}).then(function(){
+loadAgents().then(function(){return loadRooms();}).then(function(){return loadMsgs();}).then(function(){
   startSSE();
   pollTimer=setInterval(function(){if(!es||es.readyState===EventSource.CLOSED)loadMsgs(false);},5000);
   agentsTimer=setInterval(loadAgents,30000);

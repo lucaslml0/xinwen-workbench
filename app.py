@@ -11,7 +11,7 @@
 import fcntl
 import gzip
 import base64, json, os, re, sys, hashlib, time, calendar, urllib.request, uuid, threading, queue, shutil, socket, math
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -208,19 +208,34 @@ def chat_history_path(agent):
     return os.path.join(CHAT_HISTORY_DIR, agent + ".json")
 
 def chat_load(agent):
+    if CHAT_DB_READ:
+        db = chat_db()
+        if db is not None:
+            try:
+                return db.list_messages("dm:" + agent, since_id=0, limit=100000)
+            except Exception:
+                pass
     try:
         with open(chat_history_path(agent), encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return []
 
-def chat_append(agent, sender, text, image=None, file=None):
+def chat_load_json(agent):
+    """只读 JSON（写路径内部用：双写期写操作永远以 JSON 文件为准，不受 READ 开关影响）。"""
+    try:
+        with open(chat_history_path(agent), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+def chat_append(agent, sender, text, image=None, file=None, ts=None, _db_mirror=True):
     lock = _chat_lock()
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        msgs = chat_load(agent)
+        msgs = chat_load_json(agent)
         nid = (max((m.get("id", 0) for m in msgs), default=0) + 1)
-        msg = {"id": nid, "from": sender, "text": text, "ts": int(time.time())}
+        msg = {"id": nid, "from": sender, "text": text, "ts": int(ts or time.time())}
         if image:
             msg["image"] = image
         if file:
@@ -231,6 +246,8 @@ def chat_append(agent, sender, text, image=None, file=None):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(msgs, f, ensure_ascii=False)
         os.replace(tmp, p)
+        if _db_mirror:
+            _chat_db_dualwrite(agent, sender, text, nid, image=image, file=file)
         return nid
     finally:
         lock.close()
@@ -392,6 +409,88 @@ CHAT_TYPING_DIR = os.path.join(CHAT_DIR, "typing")
 CHAT_READ_DIR = os.path.join(CHAT_DIR, "read")
 CHAT_STREAM_DIR = os.path.join(CHAT_DIR, "stream")
 
+# ---- Agent 聊天数据库化 v3.2（SQLite/WAL，chat_db.py）----
+# 环境变量：WB_CHAT_DB（库文件路径，空=不启用，仍走 JSON）、
+#   WB_CHAT_DB_DUALWRITE=1（双写：JSON 主写成功后同步写库）、
+#   WB_CHAT_DB_READ=1（读走库；只在演练环境开，生产切读另行通知）。
+# 双写期 JSON 仍是事实来源；库 id 为全局自增，JSON id 为每文件自增，
+# 两空间翻译靠 messages.json_id（见 chat_db.db_id_for_json_id）。
+CHAT_DB_PATH = os.environ.get("WB_CHAT_DB", "")
+CHAT_DB_DUALWRITE = os.environ.get("WB_CHAT_DB_DUALWRITE", "") == "1"
+CHAT_DB_READ = os.environ.get("WB_CHAT_DB_READ", "") == "1"
+_CHAT_DB_OBJ = None
+_CHAT_DB_FAILED = False
+
+def _canon_agent(agent_id):
+    """把 Agent id 规范成聊天名单里的大小写（如 lei -> Lei）；不在名单里则原样返回。"""
+    if not agent_id:
+        return agent_id
+    try:
+        for a in chat_agent_list():
+            if a[0].lower() == agent_id.lower():
+                return a[0]
+    except Exception:
+        pass
+    return agent_id
+
+def _canon_room(room_id):
+    """房间 id 规范化：dm:<agent> 的 agent 部分按名单大小写；general 原样。"""
+    if room_id and room_id.startswith("dm:"):
+        return "dm:" + _canon_agent(room_id[3:])
+    return room_id
+
+_CHAT_DB_ROOMS_TS = {"ts": 0}
+
+def _chat_db_ensure_rooms(db):
+    """房间兜底（幂等，5 分钟节流）：DM 房间按聊天名单建、general 群房按成员建。
+    新成员签到/出现后自动补进 general（§6.1），不只在首次初始化时建一次。"""
+    import time as _time
+    now = _time.time()
+    if now - _CHAT_DB_ROOMS_TS["ts"] < 300:
+        return
+    _CHAT_DB_ROOMS_TS["ts"] = now
+    try:
+        _aids = [a[0] for a in chat_agent_list()]
+        for _aid in _aids:
+            db.ensure_dm_room(_aid)
+        db.ensure_general_room(_aids)
+    except Exception as e:
+        print("[chat-db] ensure rooms failed: %s" % e, flush=True)
+
+def chat_db():
+    """返回 ChatDB 单例（未启用/初始化失败返回 None，调用方自行回落 JSON）。"""
+    global _CHAT_DB_OBJ, _CHAT_DB_FAILED
+    if not CHAT_DB_PATH or _CHAT_DB_FAILED:
+        return None
+    if _CHAT_DB_OBJ is None:
+        try:
+            import chat_db as _cdb
+            _CHAT_DB_OBJ = _cdb.ChatDB(CHAT_DB_PATH)
+            _CHAT_DB_OBJ.ensure_schema()
+            _chat_db_ensure_rooms(_CHAT_DB_OBJ)
+        except Exception as e:
+            print("[chat-db] init failed: %s" % e, flush=True)
+            _CHAT_DB_FAILED = True
+            return None
+    if _CHAT_DB_OBJ is not None:
+        _chat_db_ensure_rooms(_CHAT_DB_OBJ)
+    return _CHAT_DB_OBJ
+
+def _chat_db_dualwrite(agent, sender, text, nid, image=None, file=None):
+    """双写一条刚写入 JSON 的消息进库（失败只记日志，绝不影响 JSON 主写）。"""
+    if not CHAT_DB_DUALWRITE:
+        return
+    try:
+        db = chat_db()
+        if db is not None:
+            db.append_message("dm:" + agent, sender, text, image=image, file=file,
+                              ts=int(time.time()), json_id=nid)
+    except Exception as e:
+        print("[chat-db] dual-write failed: %s" % e, flush=True)
+
+# 群聊 general 人类发言冷却（§6.3：30 秒只约束人类 luo，不约束 Agent）
+_GENERAL_COOLDOWN = {"last_user_ts": 0}
+
 def _chat_marker_path(kind_dir, agent):
     return os.path.join(kind_dir, agent + ".json")
 
@@ -412,7 +511,8 @@ def chat_read_state(agent):
         return 0, 0
 
 def chat_set_read(agent, who, up_to):
-    """写已读标记（who=user|agent），只进不退；原子替换。"""
+    """写已读标记（who=user|agent），只进不退；原子替换。
+    双写期同步镜像到库：JSON id 经 json_id 翻译成库全局 id。"""
     os.makedirs(CHAT_READ_DIR, exist_ok=True)
     lock = _chat_lock()
     try:
@@ -429,8 +529,29 @@ def chat_set_read(agent, who, up_to):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False)
             os.replace(tmp, p)
+            if CHAT_DB_DUALWRITE:
+                try:
+                    db = chat_db()
+                    if db is not None:
+                        db_up = db.db_id_for_json_id("dm:" + agent, int(up_to))
+                        if db_up:
+                            db.set_readmark("dm:" + agent, who,
+                                            "user" if who == "user" else agent, db_up)
+                except Exception as e:
+                    print("[chat-db] readmark mirror failed: %s" % e, flush=True)
     finally:
         lock.close()
+
+def chat_set_typing(agent, val):
+    """写输入状态（文件版，供 v1 typing 接口复用；与 watch 线程的 SSE 联动）。"""
+    os.makedirs(CHAT_TYPING_DIR, exist_ok=True)
+    d = {"typing": bool(val), "ts": int(time.time())}
+    p = _chat_marker_path(CHAT_TYPING_DIR, agent)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, p)
+    return d["typing"]
 
 def chat_typing_state(agent):
     """返回 (正在输入?, ts)。"""
@@ -488,7 +609,7 @@ def chat_stream_finish(agent, stream_id):
             pass
         if not text:
             return None
-        msgs = chat_load(agent)
+        msgs = chat_load_json(agent)
         nid = (max((m.get("id", 0) for m in msgs), default=0) + 1)
         msgs.append({"id": nid, "from": agent, "text": text, "ts": int(time.time())})
         p = chat_history_path(agent)
@@ -496,6 +617,7 @@ def chat_stream_finish(agent, stream_id):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(msgs, f, ensure_ascii=False)
         os.replace(tmp, p)
+        _chat_db_dualwrite(agent, agent, text, nid)
         return nid
     finally:
         lock.close()
@@ -600,6 +722,32 @@ def _chat_watch_loop():
 
 def chat_watch_start():
     t = threading.Thread(target=_chat_watch_loop, daemon=True, name="chat-watch")
+    t.start()
+
+def _chat_dispatch_loop():
+    """派发器线程（§5.4）：每 5 秒扫 outbox，@all 展开后把群聊新消息推 SSE。
+    DM 消息已由 watch 线程从 JSON 推，此处只推群聊房间，避免重复。"""
+    while True:
+        try:
+            time.sleep(5)
+            db = chat_db()
+            if db is None:
+                continue
+            for r in db.dispatch_once():
+                if r.get("status") != "done":
+                    continue
+                detail = r.get("detail") or {}
+                room_id = detail.get("room_id") or ""
+                if not room_id or room_id.startswith("dm:"):
+                    continue
+                msg = db.get_message(detail.get("message_id"))
+                if msg:
+                    CHAT_HUB.broadcast("message", {"room": room_id, "message": msg})
+        except Exception:
+            pass
+
+def chat_dispatch_start():
+    t = threading.Thread(target=_chat_dispatch_loop, daemon=True, name="chat-dispatch")
     t.start()
 
 def tasks_api():
@@ -3202,6 +3350,184 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         return True
 
+    # ---- 聊天 v1 API（令牌鉴权，架构设计 v3.2 §7/§8）----
+    def _v1_auth(self, room_id):
+        """校验 Bearer 令牌并核对房间授权。返回 (info, None) 或 (None, (code, msg))。"""
+        db = chat_db()
+        if db is None:
+            return None, (503, "chat db not enabled")
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:] if auth.startswith("Bearer ") else ""
+        info = db.verify_token(token)
+        if not info:
+            return None, (401, "unauthorized")
+        if info.get("scope") != "chat":
+            return None, (403, "scope denied")
+        # 令牌里的 agent/房间按聊天名单规范大小写（如 lei -> Lei、dm:lei -> dm:Lei），
+        # 否则 DM 写库时外键找不到房间（rooms 表只有规范写法的 dm:Lei）。
+        info["agent_id"] = _canon_agent(info.get("agent_id") or "")
+        rooms = [_canon_room(r) for r in (info.get("rooms") or [])]
+        info["rooms"] = rooms
+        if room_id and _canon_room(room_id) not in rooms:
+            return None, (403, "room denied")
+        return info, None
+
+    def _handle_chat_v1_get(self, u):
+        db = chat_db()
+        if db is None:
+            self.send_json({"ok": False, "msg": "chat db not enabled"}, 503); return
+        if u.path == "/api/chat/v1/rooms":
+            info, err = self._v1_auth(None)
+            if err:
+                self.send_json({"ok": False, "msg": err[1]}, err[0]); return
+            allowed = set(info.get("rooms") or [])
+            rooms = [r for r in db.list_rooms() if r["id"] in allowed]
+            self.send_json({"ok": True, "agent": info["agent_id"], "rooms": rooms}); return
+        m = re.fullmatch(r"/api/chat/v1/rooms/([^/]+)/messages", u.path)
+        if m:
+            room_id = _canon_room(urllib.parse.unquote(m.group(1)))
+            info, err = self._v1_auth(room_id)
+            if err:
+                self.send_json({"ok": False, "msg": err[1]}, err[0]); return
+            q = parse_qs(u.query)
+            try:
+                since_id = int((q.get("since_id") or ["0"])[0])
+            except Exception:
+                since_id = 0
+            try:
+                limit = int((q.get("limit") or ["100"])[0])
+            except Exception:
+                limit = 100
+            msgs = db.list_messages(room_id, since_id=since_id, limit=limit)
+            if room_id == "general":
+                for mm in msgs:
+                    mm["mentioned_me"] = db.message_mentions(mm["id"], info["agent_id"])
+            self.send_json({"ok": True, "room": room_id, "messages": msgs}); return
+        self.send_json({"ok": False, "msg": "not found"}, 404)
+
+    def _handle_chat_v1_post(self, u, raw):
+        db = chat_db()
+        if db is None:
+            self.send_json({"ok": False, "msg": "chat db not enabled"}, 503); return
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            self.send_json({"ok": False, "msg": "bad json"}, 400); return
+        m = re.fullmatch(r"/api/chat/v1/rooms/([^/]+)/messages", u.path)
+        if m:
+            room_id = _canon_room(urllib.parse.unquote(m.group(1)))
+            info, err = self._v1_auth(room_id)
+            if err:
+                self.send_json({"ok": False, "msg": err[1]}, err[0]); return
+            agent = info["agent_id"]
+            if room_id not in ("general", "dm:" + agent):
+                self.send_json({"ok": False, "msg": "room denied"}, 403); return
+            text = (payload.get("text", "") or "").strip()
+            if not text or len(text) > 2000:
+                self.send_json({"ok": False, "msg": "empty or too long"}, 400); return
+            ts = int(time.time())
+            if room_id == "general":
+                mid, _oid = db.append_message(room_id, agent, text, ts=ts)
+                msg = db.get_message(mid)
+                CHAT_HUB.broadcast("message", {"room": room_id, "message": msg})
+                self.send_json({"ok": True, "id": mid}); return
+            nid = chat_append(agent, agent, text, ts=ts, _db_mirror=False)
+            mid, _oid = db.append_message(room_id, agent, text, ts=ts, json_id=nid)
+            self.send_json({"ok": True, "id": mid}); return
+        m = re.fullmatch(r"/api/chat/v1/rooms/([^/]+)/read", u.path)
+        if m:
+            room_id = _canon_room(urllib.parse.unquote(m.group(1)))
+            info, err = self._v1_auth(room_id)
+            if err:
+                self.send_json({"ok": False, "msg": err[1]}, err[0]); return
+            if (payload.get("who") or "agent") != "agent":
+                self.send_json({"ok": False, "msg": "who must be agent"}, 400); return
+            try:
+                up_to = int(payload.get("up_to") or 0)
+            except Exception:
+                self.send_json({"ok": False, "msg": "bad up_to"}, 400); return
+            db.set_readmark(room_id, "agent", info["agent_id"], up_to)
+            if room_id.startswith("dm:"):
+                jid = db.json_id_for_db_id(room_id, up_to)
+                if jid:
+                    chat_set_read(room_id[3:], "agent", jid)
+            self.send_json({"ok": True}); return
+        m = re.fullmatch(r"/api/chat/v1/rooms/([^/]+)/typing", u.path)
+        if m:
+            room_id = _canon_room(urllib.parse.unquote(m.group(1)))
+            info, err = self._v1_auth(room_id)
+            if err:
+                self.send_json({"ok": False, "msg": err[1]}, err[0]); return
+            val = bool(payload.get("typing"))
+            if room_id.startswith("dm:"):
+                chat_set_typing(room_id[3:], val)
+            self.send_json({"ok": True, "typing": val}); return
+        if u.path == "/api/chat/v1/heartbeat":
+            info, err = self._v1_auth(None)
+            if err:
+                self.send_json({"ok": False, "msg": err[1]}, err[0]); return
+            agent = payload.get("agent") or ""
+            if agent.lower() != info["agent_id"].lower():
+                self.send_json({"ok": False, "msg": "agent mismatch"}, 403); return
+            agent = info["agent_id"]
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # §7：心跳同时更新两处状态文件（看板先读 agents/，再回落顶层）；
+            # 合并写：保留文件里已有的 role/tailnet 等字段，只刷新 last_seen/status。
+            for d in (os.path.join(BUS_DIR, "agents", agent), os.path.join(BUS_DIR, agent)):
+                os.makedirs(d, exist_ok=True)
+                p = os.path.join(d, "status.json")
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        data = json.load(f) or {}
+                except Exception:
+                    data = {}
+                data.update({"agent": agent, "last_seen": now, "status": "poll"})
+                tmp = p + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                os.replace(tmp, p)
+            # §6.1：签到即自动加入群聊 general
+            try:
+                if db is not None:
+                    db.ensure_general_room([agent])
+            except Exception:
+                pass
+            self.send_json({"ok": True, "last_seen": now}); return
+        if u.path == "/api/chat/v1/quota":
+            info, err = self._v1_auth(None)
+            if err:
+                self.send_json({"ok": False, "msg": err[1]}, err[0]); return
+            agent = payload.get("agent") or ""
+            if agent.lower() != info["agent_id"].lower():
+                self.send_json({"ok": False, "msg": "agent mismatch"}, 403); return
+            agent = info["agent_id"]
+            try:
+                pct = float(payload.get("pct"))
+            except Exception:
+                self.send_json({"ok": False, "msg": "bad pct"}, 400); return
+            if not (0 <= pct <= 100):
+                self.send_json({"ok": False, "msg": "pct out of range"}, 400); return
+            d = os.path.join(BUS_DIR, "agents", agent)
+            os.makedirs(d, exist_ok=True)
+            qp = os.path.join(d, "quota.json")
+            try:
+                with open(qp, encoding="utf-8") as f:
+                    qd = json.load(f) or {}
+            except Exception:
+                qd = {}
+            qd["pct"] = pct
+            qd["as_of"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            if payload.get("reset") is not None:
+                qd["reset"] = str(payload.get("reset"))
+            if payload.get("note") is not None:
+                qd["note"] = str(payload.get("note"))
+            tmp = qp + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(qd, f, ensure_ascii=False)
+            os.replace(tmp, qp)
+            self.send_json({"ok": True, "quota": qd}); return
+        self.send_json({"ok": False, "msg": "not found"}, 404)
+
     def do_GET(self):
         u = urlparse(self.path)
         if self._proxy_fans(u, None):
@@ -3283,6 +3609,15 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authed():
                 self.send_html(login_html(next_url="/change-password")); return
             self.send_html(change_password_html()); return
+        if u.path == "/api/health":
+            # 健康检查（§9）：只返回进程与数据库可用状态，不泄露敏感信息，无需登录
+            db = chat_db()
+            if db is None:
+                self.send_json({"ok": True, "db": {"enabled": False}}); return
+            h = db.health()
+            self.send_json({"ok": h["ok"], "db": h}, 200 if h["ok"] else 503); return
+        if u.path.startswith("/api/chat/v1/"):
+            self._handle_chat_v1_get(u); return
         if u.path == "/chat" or u.path.startswith("/api/chat/"):
             if not self.authed():
                 if u.path == "/chat":
@@ -3295,10 +3630,33 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     self.send_html("<h3>聊天页面未部署</h3>", 500)
                 return
+            if u.path == "/api/chat/rooms":
+                # 房间列表（浏览器用）：DM 房间 + 群聊 general（DB 未启用时 general 不可用）
+                db = chat_db()
+                rooms = []
+                for aid, _n, _i, _c, _r in chat_agent_list():
+                    rooms.append({"id": "dm:" + aid, "name": aid, "type": "dm", "members": [aid]})
+                if db is not None:
+                    for r in db.list_rooms():
+                        if r["id"] == "general":
+                            rooms.append(r)
+                self.send_json({"ok": True, "rooms": rooms, "db_enabled": db is not None}); return
             if u.path == "/api/chat/agents":
                 self.send_json({"ok": True, "agents": chat_agent_status()}); return
             if u.path == "/api/chat/messages":
                 q = parse_qs(u.query)
+                if (q.get("room") or [""])[0] == "general":
+                    db = chat_db()
+                    if db is None:
+                        self.send_json({"ok": False, "msg": "chat db not enabled"}, 503); return
+                    try:
+                        since_id = int((q.get("since_id") or ["0"])[0])
+                    except Exception:
+                        since_id = 0
+                    msgs = db.list_messages("general", since_id=since_id, limit=100000)
+                    marks = db.get_readmarks("general")
+                    self.send_json({"ok": True, "room": "general", "messages": msgs,
+                                    "read": {"user": marks.get(("user", "user"), 0)}}); return
                 agent = (q.get("agent") or [""])[0]
                 if agent not in [a[0] for a in chat_agent_list()]:
                     self.send_json({"ok": False, "msg": "unknown agent"}, 400); return
@@ -3570,6 +3928,8 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(ln) if ln else b""
         if self._proxy_fans(u, raw or None):
             return
+        if u.path.startswith("/api/chat/v1/"):
+            self._handle_chat_v1_post(u, raw); return
         if u.path == "/api/chat/send":
             if not self.authed():
                 self.send_json({"ok": False, "msg": "unauthorized"}, 401); return
@@ -3579,6 +3939,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "msg": "bad json"}, 400); return
             agent = payload.get("agent", "")
             text = (payload.get("text", "") or "").strip()
+            if payload.get("room") == "general":
+                db = chat_db()
+                if db is None:
+                    self.send_json({"ok": False, "msg": "chat db not enabled"}, 503); return
+                if not text or len(text) > 2000:
+                    self.send_json({"ok": False, "msg": "empty or too long"}, 400); return
+                now = int(time.time())
+                if now - _GENERAL_COOLDOWN["last_user_ts"] < 30:
+                    self.send_json({"ok": False, "msg": "群聊发言冷却 30 秒，请稍后再发"}, 429); return
+                _GENERAL_COOLDOWN["last_user_ts"] = now
+                mid, _oid = db.append_message("general", "user", text, ts=now)
+                msg = db.get_message(mid)
+                CHAT_HUB.broadcast("message", {"room": "general", "message": msg})
+                self.send_json({"ok": True, "id": mid}); return
             if agent not in [a[0] for a in chat_agent_list()]:
                 self.send_json({"ok": False, "msg": "unknown agent"}, 400); return
             if not text or len(text) > 2000:
@@ -3593,6 +3967,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_json({"ok": False, "msg": "bad json"}, 400); return
             agent = payload.get("agent", "")
+            if payload.get("room") == "general":
+                db = chat_db()
+                if db is None:
+                    self.send_json({"ok": False, "msg": "chat db not enabled"}, 503); return
+                try:
+                    up_to = int(payload.get("up_to") or 0)
+                except Exception:
+                    self.send_json({"ok": False, "msg": "bad up_to"}, 400); return
+                db.set_readmark("general", "user", "user", up_to)
+                self.send_json({"ok": True}); return
             if agent not in [a[0] for a in chat_agent_list()]:
                 self.send_json({"ok": False, "msg": "unknown agent"}, 400); return
             try:
@@ -3751,5 +4135,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 18080
     chat_watch_start()
+    if CHAT_DB_PATH:
+        chat_dispatch_start()
     wx_watch_start()
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

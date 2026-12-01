@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY app.py lunardate.py chat.html manifest.json sw.js ./
+COPY app.py lunardate.py chat.html manifest.json sw.js chat-helper.py chat_db.py chat-token.py chat-dispatcher.py chat-probe.py chat-healthcheck.py chat-backup.sh chat-db-ops.md ./
 COPY icons ./icons
 COPY command-center ./command-center
 COPY principle ./principle
