@@ -881,9 +881,7 @@ def chat_agent_status():
     ws_map = {s["id"]: s for s in scan_sub_agents()}
     for aid, name, initial, cls, role in chat_agent_list():
         status, status_text = "poll", "轮询模式 · 约 1 分钟取一次"
-        if aid == "Lei":
-            status, status_text = "relay", "中继模式 · 约 1 分钟回一次"
-        elif aid == "atlas":
+        if aid == "atlas":
             # atlas 是平级调度者，不跑轮询心跳；以它是否在收件箱回过消息判断是否已接入
             # （回过 = 已按邀请建了自己的轮询；最近一条用户消息若超过 30 分钟没回，认为可能离线）
             msgs_m1 = chat_load(aid)
