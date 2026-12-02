@@ -7,7 +7,7 @@
 轮换周期 90 天、提前 7 天新旧并行、旧令牌到期吊销。
 
 用法（WB_CHAT_DB 指向数据库文件）：
-  python3 chat-token.py issue <agent> [room,room...] [--days 90]
+  python3 chat-token.py issue <agent> [room,room...] [--days=90]
       房间默认 dm:<agent>,general；打印 TOKEN=... 一次（请立即存入 600 凭据文件）。
   python3 chat-token.py revoke <agent>     # 吊销该 Agent 全部令牌
   python3 chat-token.py list               # 列出令牌元数据（不含哈希与明文）
@@ -45,11 +45,34 @@ def main(argv):
             agent = argv[2]
             rooms = None
             days = 90
-            for a in argv[3:]:
-                if a.startswith("--days"):
-                    days = int(a.split("=", 1)[1] if "=" in a else argv[argv.index(a) + 1])
-                elif a and not a.startswith("--"):
+            args = argv[3:]
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a == "--days":
+                    if i + 1 >= len(args):
+                        print("usage: chat-token.py issue <agent> [room,room...] [--days N]", file=sys.stderr)
+                        return 2
+                    try:
+                        days = int(args[i + 1])
+                    except ValueError:
+                        print("usage: chat-token.py issue <agent> [room,room...] [--days N]", file=sys.stderr)
+                        return 2
+                    i += 2
+                elif a.startswith("--days="):
+                    try:
+                        days = int(a.split("=", 1)[1])
+                    except ValueError:
+                        print("usage: chat-token.py issue <agent> [room,room...] [--days N]", file=sys.stderr)
+                        return 2
+                    i += 1
+                elif a.startswith("--"):
+                    i += 1
+                elif a:
                     rooms = [r.strip() for r in a.split(",") if r.strip()]
+                    i += 1
+                else:
+                    i += 1
             if not rooms:
                 rooms = ["dm:" + agent, "general"]
             token = db.create_token(agent, rooms, days=days)

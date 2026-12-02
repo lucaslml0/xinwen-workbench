@@ -47,7 +47,7 @@ python3 chat_db.py export dm:rumi data-staging/chat/history/rumi.json
 ```sh
 export WB_CHAT_DB=/data/chat/chat.db
 python3 chat-token.py issue lei            # 打印 TOKEN=... 一次，立即存入沙盒 600 凭据文件
-python3 chat-token.py issue lei "dm:lei,general" --days 90
+python3 chat-token.py issue lei "dm:lei,general" --days=90
 python3 chat-token.py list                 # 只列元数据，不含哈希与明文
 python3 chat-token.py revoke lei           # 吊销该 Agent 全部令牌
 echo <token> | python3 chat-token.py check # 校验（从 stdin 读，不进 argv/历史）
