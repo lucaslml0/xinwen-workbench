@@ -12,9 +12,10 @@ services:
       - WB_CHAT_DB_DUALWRITE=1
       - WB_CHAT_DB_READ=1
     ports:
-      - "127.0.0.1:18081:18080"
+      - "100.119.184.84:18081:18080"
     volumes:
       - ./data-staging:/data
+      - /opt/shared/agent-bus:/data/agent-bus:ro
     healthcheck:
       test: ["CMD", "python3", "-c", "import socket; s=socket.create_connection(('127.0.0.1',18080),timeout=2); s.close()"]
       interval: 30s

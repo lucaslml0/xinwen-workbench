@@ -39,8 +39,9 @@ h2{font-size:16px;margin:20px 0 10px}
 .ttag.run{border-color:#7dd3fc;background:var(--blue-bg)}
 .ttag.done{border-color:#86efac;background:var(--green-bg)}
 .ttag.queued{border-color:#fcd34d;background:var(--amber-bg)}
+.ttag.cancelled{border-color:var(--line);background:var(--gray-bg);color:var(--muted);text-decoration:line-through}
 .notask{color:var(--muted);font-size:13px;margin-top:6px}
-.cols{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;align-items:start}
+.cols{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;align-items:start}
 .col h3{font-size:14px;margin:0 0 8px}
 .col h3 .n{color:var(--muted);font-weight:600}
 .tcard{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:10px;cursor:pointer}
@@ -55,6 +56,7 @@ h2{font-size:16px;margin:20px 0 10px}
 .st.queued{color:var(--amber)}
 .st.doing{color:var(--blue)}
 .st.done{color:var(--green)}
+.st.cancelled{color:var(--muted)}
 .who2{display:none}
 .mini-av{width:20px;height:20px;border-radius:50%;background:var(--accent);color:#fff;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700}
 .mini-av.none{background:#d4d4d8;color:var(--muted)}
@@ -151,6 +153,7 @@ h2{font-size:16px;margin:20px 0 10px}
     <div class="tab q" data-col="queued">待领取 <b>0</b></div>
     <div class="tab d" data-col="doing">进行中 <b>0</b></div>
     <div class="tab f" data-col="done">已完成 <b>0</b></div>
+    <div class="tab x" data-col="cancelled">已取消 <b>0</b></div>
   </div>
   <div class="cols" id="cols"></div>
   <div id="detail"></div>
@@ -276,8 +279,8 @@ function fmtTs(ts){if(!ts)return"—";var d=new Date(ts*1000);return ("0"+(d.get
 function api(p){return fetch(p,{credentials:"same-origin"}).then(function(r){if(r.status===401)throw new Error("unauthorized");return r.json();});}
 var agents=[], tasks=[], selId=null, curTab="all";
 function isMobile(){return window.matchMedia("(max-width:700px)").matches;}
-var ST_LABEL={queued:"待领取",doing:"进行中",done:"已完成"};
-var ST_CLS={queued:"queued",doing:"doing",done:"done"};
+var ST_LABEL={queued:"待领取",doing:"进行中",done:"已完成",cancelled:"已取消"};
+var ST_CLS={queued:"queued",doing:"doing",done:"done",cancelled:"cancelled"};
 function showErr(t){var e=document.getElementById("err");e.style.display=t?"block":"none";e.textContent=t||"";}
 function agentTasks(a){
   return tasks.filter(function(t){
@@ -291,11 +294,13 @@ function render(){
   var q=tasks.filter(function(t){return t.status==="queued";}).length;
   var d=tasks.filter(function(t){return t.status==="doing";}).length;
   var f=tasks.filter(function(t){return t.status==="done";}).length;
+  var cx=tasks.filter(function(t){return t.status==="cancelled";}).length;
   document.getElementById("chips").innerHTML=
     '<span class="chip">工单 <b>'+tasks.length+'</b></span>'+
     '<span class="chip warn">待领取 <b>'+q+'</b></span>'+
     '<span class="chip run">进行中 <b>'+d+'</b></span>'+
     '<span class="chip done">已完成 <b>'+f+'</b></span>'+
+    '<span class="chip">已取消 <b>'+cx+'</b></span>'+
     '<span class="chip">Agent 在线 <b>'+online+' / '+agents.length+'</b></span>';
   document.querySelectorAll("#tabs .tab").forEach(function(tab){
     var k=tab.getAttribute("data-col");
@@ -332,7 +337,7 @@ function render(){
     al.appendChild(card);
   });
   var cols=document.getElementById("cols");cols.innerHTML="";
-  [["queued","待领取"],["doing","进行中"],["done","已完成"]].forEach(function(pair){
+  [["queued","待领取"],["doing","进行中"],["done","已完成"],["cancelled","已取消"]].forEach(function(pair){
     var key=pair[0], label=pair[1];
     var list=tasks.filter(function(t){return t.status===key;});
     var col=document.createElement("div");col.className="col"+((curTab==="all"||curTab===key)?" show":"");

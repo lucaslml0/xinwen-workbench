@@ -759,6 +759,7 @@ def tasks_api():
     except Exception:
         names = []
     status_label = {"queued": "待领取", "doing": "进行中", "done": "已完成",
+                    "cancelled": "已取消",
                     "待领取": "待领取", "进行中": "进行中", "已完成": "已完成"}
     for n in names:
         d = os.path.join(tasks_dir, n)
@@ -778,41 +779,77 @@ def tasks_api():
         except Exception:
             tlines = []
         section = ""
+        seen_meta = set()
         for ln in tlines:
             s = ln.strip()
             if s.startswith("# "):
-                title = s[2:].strip()
+                if not title:
+                    title = s[2:].strip()
             elif s.startswith("## "):
                 section = s[3:].strip()
-            elif s.startswith("- ") and "：" in s:
-                k, v = s[2:].split("：", 1)
-                k = k.strip(); v = v.strip()
-                if k == "认领者":
-                    assignee = v
-                elif k == "指派给":
-                    if not assignee:
-                        assignee = v
-                elif k == "认领时间":
-                    claimed_at = v
-                elif k == "状态":
-                    status = v
-                elif k == "来源":
-                    source = v
-            elif section == "任务" and s and not task_text:
-                task_text = s
-        # 状态归一化：task.md 里 in_progress / 进行中 等写法都归到 queued/doing/done，
-        # 否则看板三列与计数（只认这三个值）会漏掉该工单
-        status = {"queued": "queued", "待领取": "queued", "todo": "queued", "pending": "queued",
-                  "doing": "doing", "in_progress": "doing", "in-progress": "doing",
-                  "inprogress": "doing", "进行中": "doing",
-                  "done": "done", "completed": "done", "finished": "done",
-                  "complete": "done", "已完成": "done"}.get(status.strip().lower(), status)
+            else:
+                # 元数据行容错（T20261202-022 修复）：工单有两种写法——
+                # 「- 状态：doing」与平铺「状态：doing」，旧解析只认前者，
+                # 平铺写法的状态/认领者/认领时间全丢、工单被默认成待领取。
+                # 改为：去可选的「- 」前缀后按行首键名匹配，每键只取首现
+                # （已核全库：无工单存在两个不同状态值，首现即真值）。
+                meta = s[2:].strip() if s.startswith("- ") else s
+                m = re.match(r"^(认领者|指派给|认领时间|状态|来源)\s*[：:]\s*(.*)$", meta)
+                if m and m.group(1) not in seen_meta:
+                    k, v = m.group(1), m.group(2).strip()
+                    seen_meta.add(k)
+                    if k == "认领者":
+                        # 合并写法「认领者：Lei，认领时间：…」拆开
+                        cm = re.match(r"^(.*?)[，,]\s*认领时间\s*[：:]\s*(.*)$", v)
+                        if cm:
+                            v = cm.group(1).strip()
+                            if not claimed_at:
+                                claimed_at = cm.group(2).strip()
+                        # 括号写法「Lei（2026-12-01 16:27 …）」：括号内是日期时拆为认领时间；
+                        # 「Juno（子 Agent）」这类身份注记不是日期，保持原样
+                        pm = re.match(r"^(.*?)[（(](\d{4}-\d{1,2}-\d{1,2}.*)[）)]$", v)
+                        if pm and not claimed_at:
+                            assignee = pm.group(1).strip()
+                            claimed_at = pm.group(2).strip()
+                        else:
+                            assignee = v
+                    elif k == "指派给":
+                        if not assignee:
+                            assignee = v
+                    elif k == "认领时间":
+                        claimed_at = v
+                    elif k == "状态":
+                        status = v
+                    elif k == "来源":
+                        source = v
+                elif section == "任务" and s and not task_text:
+                    task_text = s
+        # 状态归一化：取值的首个状态词归一，容忍尾注——「done（待验收）」、
+        # 「cancelled（…作废…）」旧逻辑整串精确匹配失败、原样漏出，
+        # 工单掉出看板三列与计数。归到 queued/doing/done/cancelled 四类。
+        def _norm_status(raw):
+            v = (raw or "").strip()
+            m = re.match(r"(?i)^(queued|todo|pending|待领取|doing|in_progress|in-progress|inprogress|进行中|done|completed|complete|finished|已完成|cancelled|canceled|已取消|取消|作废)", v)
+            if not m:
+                return v
+            w = m.group(1).lower()
+            if w in ("queued", "todo", "pending", "待领取"):
+                return "queued"
+            if w in ("doing", "in_progress", "in-progress", "inprogress", "进行中"):
+                return "doing"
+            if w in ("done", "completed", "complete", "finished", "已完成"):
+                return "done"
+            return "cancelled"
+        status = _norm_status(status)
         if not title:
             title = n
+        # 编号与标题拆分（修复）：标题有「T编号 标题文字：…」写法（空格分隔、
+        # 冒号在标题中间），旧逻辑按首个冒号硬拆会把编号吞进标题前半段。
+        # 改为编号恒取目录名，标题只剥掉开头的「编号+分隔符」前缀。
         tid = n
-        if "：" in title and title.split("：", 1)[0].strip().startswith("T"):
-            tid, title = title.split("：", 1)
-            tid = tid.strip(); title = title.strip()
+        tm = re.match(r"^(T\d{8}-\d{3})\s*[：:]?\s*(.*)$", title)
+        if tm:
+            title = tm.group(2).strip() or tm.group(1)
         result_text = ""
         result_status = ""
         try:
@@ -822,17 +859,18 @@ def tasks_api():
             result_text = ""
         for ln in result_text.splitlines():
             s = ln.strip()
-            if s.startswith("- ") and "：" in s:
-                k, v = s[2:].split("：", 1)
-                if k.strip() == "状态":
-                    result_status = v.strip()
-                    break
+            meta = s[2:].strip() if s.startswith("- ") else s
+            m = re.match(r"^状态\s*[：:]\s*(.*)$", meta)
+            if m:
+                result_status = _norm_status(m.group(1))
+                break
         preview_lines = []
         for ln in result_text.splitlines():
             s = ln.strip()
             if not s or s.startswith("#"):
                 continue
-            if s.startswith("- ") and "：" in s and s[2:].split("：", 1)[0].strip() in ("状态", "认领者", "认领时间"):
+            _meta = s[2:].strip() if s.startswith("- ") else s
+            if re.match(r"^(状态|认领者|认领时间)\s*[：:]", _meta):
                 continue
             preview_lines.append(s)
             if len(preview_lines) >= 2:
