@@ -3297,6 +3297,110 @@ def brief_content_html(b):
 def render_brief(b):
     return page_head(b.get("headline", "简报")) + brief_content_html(b) + page_foot()
 
+
+# === Cloudflare Access JWT 公网入口校验（T20261204-002）===
+# 公网入口（经 Cloudflare Tunnel + Access）到达的请求会带
+# Cf-Access-Jwt-Assertion 头；本段在应用侧独立验签（不只信任 cloudflared
+# 转发）：RS256 签名（JWKS）、exp、aud、（可选）iss 任一不过即 401。
+# 启用：环境变量 WB_CF_ACCESS_MODE=on，并配置
+#   WB_CF_ACCESS_AUD     期望的 aud（Access 应用的 AUD tag）
+#   WB_CF_ACCESS_ISSUER  期望的 iss（团队域名，可选，设了才验）
+#   WB_CF_ACCESS_JWKS_URL  JWKS 地址（生产： https://<team>.cloudflareaccess.com/cdn-cgi/access/certs）
+#   WB_CF_ACCESS_JWKS_FILE JWKS 本地文件（优先于 URL，staging 测试用）
+# 覆盖范围：页面（/、/board、/chat）与 /api/tasks、/api/chat/agents、
+# /api/chat/messages、/api/chat/send、/api/chat/v1/*。例外：v1 请求带
+# 有效 agent Bearer 令牌时免 JWT 门（尾网 agent 通道与 JWT 门互不影响）。
+import base64 as _cf_b64, hashlib as _cf_hash, hmac as _cf_hmac, time as _cf_time
+_CF_JWKS_CACHE = {"ts": 0.0, "keys": {}}
+
+def _cf_enabled():
+    return (os.environ.get("WB_CF_ACCESS_MODE") or "").strip().lower() == "on"
+
+def _cf_b64u_dec(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+def _cf_jwks():
+    now = _cf_time.time()
+    if _CF_JWKS_CACHE["keys"] and now - _CF_JWKS_CACHE["ts"] < 300:
+        return _CF_JWKS_CACHE["keys"]
+    data = None
+    fpath = (os.environ.get("WB_CF_ACCESS_JWKS_FILE") or "").strip()
+    if fpath:
+        with open(fpath, encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        url = (os.environ.get("WB_CF_ACCESS_JWKS_URL") or "").strip()
+        if not url:
+            return {}
+        with urllib.request.urlopen(url, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    keys = {}
+    for k in (data or {}).get("keys") or []:
+        if k.get("kty") == "RSA" and k.get("kid"):
+            keys[k["kid"]] = k
+    _CF_JWKS_CACHE["ts"] = now
+    _CF_JWKS_CACHE["keys"] = keys
+    return keys
+
+def _cf_verify(token):
+    """返回 (True, claims) 或 (False, reason)。只用标准库做 RS256 验签。"""
+    if not token:
+        return False, "missing"
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False, "format"
+    try:
+        header = json.loads(_cf_b64u_dec(parts[0]).decode("utf-8"))
+        payload = json.loads(_cf_b64u_dec(parts[1]).decode("utf-8"))
+    except Exception:
+        return False, "decode"
+    if header.get("alg") != "RS256":
+        return False, "alg"
+    try:
+        keys = _cf_jwks()
+    except Exception:
+        return False, "jwks"
+    key = keys.get(header.get("kid") or "")
+    if key is None:
+        return False, "kid"
+    try:
+        n = int.from_bytes(_cf_b64u_dec(key["n"]), "big")
+        e = int.from_bytes(_cf_b64u_dec(key["e"]), "big")
+        sig = int.from_bytes(_cf_b64u_dec(parts[2]), "big")
+    except Exception:
+        return False, "keymat"
+    em = pow(sig, e, n).to_bytes((n.bit_length() + 7) // 8, "big")
+    digest = _cf_hash.sha256((parts[0] + "." + parts[1]).encode("ascii")).digest()
+    t = bytes.fromhex("3031300d060960864801650304020105000420") + digest
+    if len(em) < len(t) + 11:
+        return False, "sig"
+    expected = b"\x00\x01" + b"\xff" * (len(em) - len(t) - 3) + b"\x00" + t
+    if not _cf_hmac.compare_digest(em, expected):
+        return False, "sig"
+    now = _cf_time.time()
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or exp <= now:
+        return False, "expired"
+    nbf = payload.get("nbf")
+    if isinstance(nbf, (int, float)) and nbf > now + 60:
+        return False, "nbf"
+    aud_want = (os.environ.get("WB_CF_ACCESS_AUD") or "").strip()
+    if aud_want:
+        aud = payload.get("aud")
+        auds = aud if isinstance(aud, list) else [aud]
+        if aud_want not in auds:
+            return False, "aud"
+    iss_want = (os.environ.get("WB_CF_ACCESS_ISSUER") or "").strip()
+    if iss_want and payload.get("iss") != iss_want:
+        return False, "iss"
+    return True, payload
+
+_CF_SCOPE_EXACT = {"/", "/board", "/board/", "/chat", "/api/tasks",
+                   "/api/chat/agents", "/api/chat/messages", "/api/chat/send"}
+
+def _cf_in_scope(path):
+    return path in _CF_SCOPE_EXACT or path.startswith("/api/chat/v1/")
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -3387,6 +3491,33 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     # ---- 聊天 v1 API（令牌鉴权，架构设计 v3.2 §7/§8）----
+    def _bearer_agent_ok(self):
+        """v1 的 agent Bearer 令牌是否有效（只验令牌本身，不验房间）。"""
+        try:
+            db = chat_db()
+            if db is None:
+                return False
+            auth = self.headers.get("Authorization", "")
+            tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if not tok:
+                return False
+            info = db.verify_token(tok)
+            return bool(info and info.get("scope") == "chat")
+        except Exception:
+            return False
+
+    def _cf_gate(self, path):
+        """公网入口 CF Access JWT 门。True=放行；False=已回 401。"""
+        if not _cf_enabled() or not _cf_in_scope(path):
+            return True
+        if path.startswith("/api/chat/v1/") and self._bearer_agent_ok():
+            return True
+        ok, _why = _cf_verify(self.headers.get("Cf-Access-Jwt-Assertion", ""))
+        if ok:
+            return True
+        self.send_json({"ok": False, "msg": "cf access jwt required or invalid", "cf_gate": True}, 401)
+        return False
+
     def _v1_auth(self, room_id):
         """校验 Bearer 令牌并核对房间授权。返回 (info, None) 或 (None, (code, msg))。"""
         db = chat_db()
@@ -3584,6 +3715,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        if not self._cf_gate(u.path):
+            return
         if self._proxy_fans(u, None):
             return
         if u.path == "/manifest.json":
@@ -3980,6 +4113,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         ln = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(ln) if ln else b""
+        if not self._cf_gate(u.path):
+            return
         if self._proxy_fans(u, raw or None):
             return
         if u.path.startswith("/api/chat/v1/"):
