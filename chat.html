@@ -49,6 +49,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hira
 #chatHead .quota{color:var(--muted);font-size:13px}
 #chatHead .quota:empty{display:none}
 #msgs{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.historyBar{align-self:center;flex-shrink:0}
+.historyBar button{border:1px solid var(--border);background:var(--card);color:var(--accent);border-radius:999px;padding:6px 14px;font-size:13px;cursor:pointer}
+.emptyNote{align-self:center;color:var(--muted);font-size:13px;padding:12px}
 .msg{max-width:75%;padding:10px 12px;border-radius:12px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
 .msg .meta{font-size:11px;color:var(--muted);margin-top:4px}
 .msg.user{align-self:flex-end;background:var(--me);color:var(--me-text)}
@@ -110,11 +113,14 @@ var agents=[];
 var rooms=[];
 var groupMembers=[];
 var msgs=[];
+var showHistory=false;
 if(params.get("agent")||params.get("room"))document.body.classList.add("show-chat");
 var es=null, pollTimer=null, agentsTimer=null;
 var streamBubble=null, streamId=null;
 function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
-function fmtTs(ts){if(!ts)return"";var d=new Date(ts*1000);return ("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2);}
+// Asia/Shanghai 为 UTC+8 且无夏令时；当天起点按上海自然日计算，与浏览器所在时区无关
+function todayStartShanghai(){var now=Math.floor(Date.now()/1000);return Math.floor((now+28800)/86400)*86400-28800;}
+function fmtTs(ts){if(!ts)return"";var d=new Date((ts+28800)*1000);var hm=("0"+d.getUTCHours()).slice(-2)+":"+("0"+d.getUTCMinutes()).slice(-2);if(ts>=todayStartShanghai())return hm;return ("0"+(d.getUTCMonth()+1)).slice(-2)+"-"+("0"+d.getUTCDate()).slice(-2)+" "+hm;}
 function showErr(t){var e=document.getElementById("err");if(!t){e.style.display="none";e.textContent="";return;}e.style.display="block";e.textContent=t;}
 function api(path,opt){return fetch(path,Object.assign({credentials:"same-origin",headers:{"Content-Type":"application/json"}},opt||{}));}
 function renderGroups(){
@@ -154,9 +160,25 @@ function renderAgents(){
     document.getElementById("input").placeholder="在群聊里发消息…（@all 通知全体，Cmd/Alt+Enter 发送，Enter 换行）";
   }else if(cur){document.getElementById("headAvatar").innerHTML=(cur.hasAvatar&&cur.img?'<img src="'+esc(cur.img)+'" alt="" onerror="this.remove()">':'')+esc(cur.initial||cur.name.slice(0,1));document.getElementById("headName").textContent=cur.name;document.getElementById("headStatus").textContent=cur.statusText||"";document.getElementById("headQuota").textContent=(cur.quota!=null)?("免费额度剩余 "+cur.quota+"%"+(cur.quotaReset?" · "+cur.quotaReset+"重置":"")+(cur.quotaTokens!=null?" · 附加词元剩 "+cur.quotaTokens:"")):"免费额度未上报";document.getElementById("input").placeholder="给 "+cur.name+" 发消息…（Cmd/Alt+Enter 发送，Enter 换行）";}
 }
-function renderMsgs(){
-  var box=document.getElementById("msgs");box.innerHTML="";
-  msgs.forEach(function(m){
+function renderMsgs(keepPos){
+  var box=document.getElementById("msgs");
+  var prevH=box.scrollHeight,prevTop=box.scrollTop;
+  box.innerHTML="";
+  // 群聊默认只显示当天（Asia/Shanghai）消息；历史保留，点顶部按钮展开/收起。DM 不过滤。
+  var start=todayStartShanghai();
+  var older=currentRoom==="general"?msgs.filter(function(m){return !m.ts||m.ts<start;}):[];
+  var visible=(currentRoom==="general"&&!showHistory)?msgs.filter(function(m){return m.ts&&m.ts>=start;}):msgs;
+  if(older.length){
+    var bar=document.createElement("div");bar.className="historyBar";
+    var btn=document.createElement("button");btn.type="button";
+    btn.textContent=showHistory?"只显示今天的消息":("查看历史消息（"+older.length+" 条）");
+    btn.onclick=function(){showHistory=!showHistory;renderMsgs(true);};
+    bar.appendChild(btn);box.appendChild(bar);
+  }
+  if(currentRoom==="general"&&!showHistory&&!visible.length){
+    var note=document.createElement("div");note.className="emptyNote";note.textContent="今天暂无消息";box.appendChild(note);
+  }
+  visible.forEach(function(m){
     var div=document.createElement("div");
     var who=m.from==="user"?"user":"agent";
     div.className="msg "+who;
@@ -169,7 +191,7 @@ function renderMsgs(){
     div.innerHTML=body+'<div class="meta">'+esc(name)+" · "+fmtTs(m.ts)+"</div>";
     box.appendChild(div);
   });
-  box.scrollTop=box.scrollHeight;
+  if(keepPos)box.scrollTop=Math.max(0,box.scrollHeight-prevH+prevTop);else box.scrollTop=box.scrollHeight;
 }
 function loadAgents(){
   return api("/api/chat/agents").then(function(r){if(r.status===401)throw new Error("unauthorized");return r.json();}).then(function(d){
@@ -194,7 +216,7 @@ function loadMsgs(markRead){
   });
 }
 function selectRoom(id){
-  currentRoom=id;
+  currentRoom=id;showHistory=false;
   document.body.classList.add("show-chat");
   try{history.replaceState(null,"","/chat?room="+encodeURIComponent(id));}catch(e){}
   streamBubble=null;streamId=null;
@@ -202,7 +224,7 @@ function selectRoom(id){
 }
 function selectAgent(id){
   current=id;
-  currentRoom="dm:"+id;
+  currentRoom="dm:"+id;showHistory=false;
   document.body.classList.add("show-chat");
   try{history.replaceState(null,"","/chat?agent="+encodeURIComponent(id));}catch(e){}
   streamBubble=null;streamId=null;
