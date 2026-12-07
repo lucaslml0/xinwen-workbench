@@ -216,9 +216,9 @@ def _room_for(agent, room_arg):
     return room
 
 
-def http_read(agent, room):
+def http_read(agent, room, since_id=0):
     msgs = []
-    since = 0
+    since = int(since_id or 0)
     while True:
         d = _api_call("GET", "/api/chat/v1/rooms/%s/messages?since_id=%d&limit=500"
                       % (urllib.parse.quote(room, safe=""), since))
@@ -294,10 +294,16 @@ def http_heartbeat(agent):
 def main():
     argv = sys.argv[1:]
     room_arg = None
+    since_id = 0
     rest = []
     for a in argv:
         if a.startswith("--room="):
             room_arg = a.split("=", 1)[1]
+        elif a.startswith("--since-id="):
+            try:
+                since_id = int(a.split("=", 1)[1])
+            except Exception:
+                since_id = 0
         else:
             rest.append(a)
     if len(rest) < 2:
@@ -310,7 +316,7 @@ def main():
     if use_http:
         try:
             if cmd == "read":
-                return http_read(agent, room)
+                return http_read(agent, room, since_id)
             if cmd == "append":
                 return http_append(agent, room, rest[2] if len(rest) > 2 else "")
             if cmd == "readmark":
