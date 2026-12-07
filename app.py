@@ -3509,8 +3509,13 @@ class Handler(BaseHTTPRequestHandler):
             now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             # §7：心跳同时更新两处状态文件（看板先读 agents/，再回落顶层）；
             # 合并写：保留文件里已有的 role/tailnet 等字段，只刷新 last_seen/status。
+            persisted = True
             for d in (os.path.join(BUS_DIR, "agents", agent), os.path.join(BUS_DIR, agent)):
-                os.makedirs(d, exist_ok=True)
+                try:
+                    os.makedirs(d, exist_ok=True)
+                except OSError:
+                    persisted = False
+                    continue
                 p = os.path.join(d, "status.json")
                 try:
                     with open(p, encoding="utf-8") as f:
@@ -3519,16 +3524,21 @@ class Handler(BaseHTTPRequestHandler):
                     data = {}
                 data.update({"agent": agent, "last_seen": now, "status": "poll"})
                 tmp = p + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False)
-                os.replace(tmp, p)
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False)
+                    os.replace(tmp, p)
+                except OSError:
+                    # 只读挂载（如 staging :ro）时跳过落盘，心跳仍成功；
+                    # 看板新鲜度由生产心跳写同一批共享文件保障。
+                    persisted = False
             # §6.1：签到即自动加入群聊 general
             try:
                 if db is not None:
                     db.ensure_general_room([agent])
             except Exception:
                 pass
-            self.send_json({"ok": True, "last_seen": now}); return
+            self.send_json({"ok": True, "last_seen": now, "persisted": persisted, "read_only": not persisted}); return
         if u.path == "/api/chat/v1/quota":
             info, err = self._v1_auth(None)
             if err:
@@ -3544,7 +3554,11 @@ class Handler(BaseHTTPRequestHandler):
             if not (0 <= pct <= 100):
                 self.send_json({"ok": False, "msg": "pct out of range"}, 400); return
             d = os.path.join(BUS_DIR, "agents", agent)
-            os.makedirs(d, exist_ok=True)
+            persisted = True
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError:
+                persisted = False
             qp = os.path.join(d, "quota.json")
             try:
                 with open(qp, encoding="utf-8") as f:
@@ -3558,10 +3572,14 @@ class Handler(BaseHTTPRequestHandler):
             if payload.get("note") is not None:
                 qd["note"] = str(payload.get("note"))
             tmp = qp + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(qd, f, ensure_ascii=False)
-            os.replace(tmp, qp)
-            self.send_json({"ok": True, "quota": qd}); return
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(qd, f, ensure_ascii=False)
+                os.replace(tmp, qp)
+            except OSError:
+                # 只读挂载时跳过落盘，仍返回 ok（与心跳同理）。
+                persisted = False
+            self.send_json({"ok": True, "quota": qd, "persisted": persisted, "read_only": not persisted}); return
         self.send_json({"ok": False, "msg": "not found"}, 404)
 
     def do_GET(self):
