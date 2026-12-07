@@ -188,7 +188,9 @@ function renderMsgs(keepPos){
     if(m.text){body+=esc(m.text);}
     if(!body)body="(空消息)";
     var name=m.from==="user"?"我":(m.from||"");
-    div.innerHTML=body+'<div class="meta">'+esc(name)+" · "+fmtTs(m.ts)+"</div>";
+    var idx=(m.id==null?"":" · #"+esc(m.id));
+    if(m.id!=null)div.dataset.msgId=m.id;
+    div.innerHTML=body+'<div class="meta">'+esc(name)+" · "+fmtTs(m.ts)+idx+"</div>";
     box.appendChild(div);
   });
   if(keepPos)box.scrollTop=Math.max(0,box.scrollHeight-prevH+prevTop);else box.scrollTop=box.scrollHeight;
